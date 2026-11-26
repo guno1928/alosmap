@@ -303,29 +303,6 @@ func (m *TypedMap[K, V]) ifaceSwapKey(key K, val V) (V, bool) {
 	return m.swapLocked(h, key, val, md, typedNever, typedNowUnread, typedNowUnread)
 }
 
-func (m *TypedMap[K, V]) ifaceComputeFast(e *typedEntry[K], fn func(oldValue V, loaded bool) (newValue V, op ComputeOp), timed bool, step *computeStep[V]) (V, bool, bool) {
-	for attempt := 0; attempt < computeFastAttempts; attempt++ {
-		old, live := m.ifaceLoad(e)
-		if !live || (timed && !m.permanent(e)) {
-			break
-		}
-		newValue, op := fn(old, true)
-		if op == CancelOp {
-			return old, true, true
-		}
-		if op != UpdateOp || !m.ifaceFits(e, newValue) {
-			step.record(old, typedWideToken{}, newValue, op)
-			break
-		}
-		if atomic.CompareAndSwapPointer(e.ptrCell(), ifaceData(old), ifaceData(newValue)) {
-			m.touch(e)
-			return newValue, true, true
-		}
-	}
-	var zero V
-	return zero, false, false
-}
-
 func (m *TypedMap[K, V]) ifaceReplaceMatching(e *typedEntry[K], old V, next unsafe.Pointer) bool {
 	cell := e.ptrCell()
 	for {

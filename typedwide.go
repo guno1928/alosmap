@@ -682,14 +682,10 @@ func (m *TypedMap[K, V]) wideReplaceLive(e *typedEntry[K], val, prev *V, timed b
 }
 
 func (m *TypedMap[K, V]) wideCommit(e *typedEntry[K], token typedWideToken, val V) bool {
-	return m.wideCommitAt(e, token, val, false)
-}
-
-func (m *TypedMap[K, V]) wideCommitAt(e *typedEntry[K], token typedWideToken, val V, claimFirst bool) bool {
 	if m.wideBoxed() {
 		return m.boxCommit(e, token, &val)
 	}
-	return m.wideReplace(e, token.state, &val, nil, claimFirst)
+	return m.wideReplace(e, token.state, &val, nil, false)
 }
 
 func (m *TypedMap[K, V]) wideStore(e *typedEntry[K], val *V, timed bool) bool {
@@ -869,29 +865,6 @@ func (m *TypedMap[K, V]) wideSealIf(e *typedEntry[K], old V) bool {
 			return true
 		}
 	}
-}
-
-func (m *TypedMap[K, V]) wideComputeFast(e *typedEntry[K], fn func(oldValue V, loaded bool) (newValue V, op ComputeOp), timed bool, step *computeStep[V]) (V, bool, bool) {
-	for attempt := 0; attempt < computeFastAttempts; attempt++ {
-		old, token, live := m.wideObserve(e)
-		if !live || (timed && !m.permanent(e)) {
-			break
-		}
-		newValue, op := fn(old, true)
-		if op == CancelOp {
-			return old, true, true
-		}
-		if op != UpdateOp {
-			step.record(old, token, newValue, op)
-			break
-		}
-		if m.wideCommitAt(e, token, newValue, attempt > 0) {
-			m.touch(e)
-			return newValue, true, true
-		}
-	}
-	var zero V
-	return zero, false, false
 }
 
 func (m *TypedMap[K, V]) wideTryCompareAndSwap(e *typedEntry[K], old, new V, timed bool) (swapped, decided bool) {

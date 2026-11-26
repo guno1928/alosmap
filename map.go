@@ -933,13 +933,15 @@ func (m *Map) CompareAndSwap(key Key, oldValue any, newValue any) bool {
 //
 // fn receives the current live value and whether one was loaded, and returns the new
 // value with UpdateOp to store it, DeleteOp to remove the key, or CancelOp to leave
-// the map unchanged. fn may run more than once when other writers race on the same
-// key, so it must be free of side effects. Compute returns the stored value and true
-// after UpdateOp, the removed value and false after DeleteOp, and the current value
-// and whether one was loaded after CancelOp.
+// the map unchanged. Compute returns the stored value and true after UpdateOp, the
+// removed value and false after DeleteOp, and the current value and whether one was
+// loaded after CancelOp.
 //
-// fn may run while the map holds an internal shard lock, so it must not read or
-// write the same Map; doing so can deadlock.
+// fn runs while Compute holds the key's shard lock, so Compute calls on the same key
+// never overlap, and fn runs once per call when only Compute writes the key. A plain
+// write such as Store does not wait for the lock; if one changes the key while fn
+// runs, fn runs again on the new value, so any side effect in fn must be safe to
+// repeat in that case. fn must not read or write the same Map; doing so can deadlock.
 func (m *Map) Compute(key Key, fn func(oldValue any, loaded bool) (newValue any, op ComputeOp)) (any, bool) {
 	if key.isInt {
 		return m.intEngine().Compute(key.i, fn)

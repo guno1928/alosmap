@@ -354,8 +354,6 @@ const (
 	DeleteOp
 )
 
-const computeFastAttempts = 2
-
 type computeStep[V any] struct {
 	old      V
 	token    typedWideToken
@@ -395,77 +393,42 @@ var permanentCompute = computeLimits{deadline: typedNever}
 //
 // fn receives the current live value and whether one was loaded, and returns the new
 // value with UpdateOp to store it, DeleteOp to remove the key, or CancelOp to leave
-// the map unchanged. A stored value has no TTL and no hit limit. fn may run more than
-// once when other writers race on the same key, so it must be free of side effects.
-// Compute returns the stored value and true after UpdateOp, the removed value and
-// false after DeleteOp, and the current value and whether one was loaded after
-// CancelOp.
+// the map unchanged. A stored value has no TTL and no hit limit. Compute returns the
+// stored value and true after UpdateOp, the removed value and false after DeleteOp,
+// and the current value and whether one was loaded after CancelOp.
 //
-// fn may run while the map holds an internal shard lock, so it must not read or
+// fn runs while Compute holds the key's shard lock, so Compute, ComputeWithOptions
+// and ComputeKeepTTL calls on the same key never overlap, and fn runs once per call
+// when only those methods write the key. A plain write such as Store does not wait
+// for the lock; if one changes the key while fn runs, fn runs again on the new value,
+// so any side effect in fn must be safe to repeat in that case. fn must not read or
 // write the same map; doing so can deadlock.
 func (m *TypedMap[K, V]) Compute(key K, fn func(oldValue V, loaded bool) (newValue V, op ComputeOp)) (V, bool) {
-	return m.compute(key, fn, permanentCompute, true)
+	return m.compute(key, fn, permanentCompute)
 }
 
 // ComputeWithOptions is Compute that applies opt (TTL, Hits) to the value fn stores.
-// With a zero opt it behaves exactly like Compute.
-//
-// fn may run while the map holds an internal shard lock, so it must not read or
-// write the same map; doing so can deadlock.
+// With a zero opt it behaves exactly like Compute, and it shares Compute's locking
+// rules for fn.
 func (m *TypedMap[K, V]) ComputeWithOptions(key K, fn func(oldValue V, loaded bool) (newValue V, op ComputeOp), opt EntryOptions) (V, bool) {
 	if opt.TTL <= 0 && opt.Hits <= 0 {
-		return m.compute(key, fn, permanentCompute, true)
+		return m.compute(key, fn, permanentCompute)
 	}
 	m.prepareOptions(opt)
 	md, deadline := m.optionLimits(opt)
-	return m.compute(key, fn, computeLimits{md: md, deadline: deadline}, false)
+	return m.compute(key, fn, computeLimits{md: md, deadline: deadline})
 }
 
 // ComputeKeepTTL is Compute except that when fn updates a live entry, the entry keeps
 // its remaining TTL and hit budget. A value stored for an absent or expired key has
-// neither.
-//
-// fn may run while the map holds an internal shard lock, so it must not read or
-// write the same map; doing so can deadlock.
+// neither. It shares Compute's locking rules for fn.
 func (m *TypedMap[K, V]) ComputeKeepTTL(key K, fn func(oldValue V, loaded bool) (newValue V, op ComputeOp)) (V, bool) {
-	return m.compute(key, fn, computeLimits{deadline: typedNever, keep: true}, true)
+	return m.compute(key, fn, computeLimits{deadline: typedNever, keep: true})
 }
 
-func (m *TypedMap[K, V]) compute(key K, fn func(oldValue V, loaded bool) (newValue V, op ComputeOp), lim computeLimits, fast bool) (V, bool) {
+func (m *TypedMap[K, V]) compute(key K, fn func(oldValue V, loaded bool) (newValue V, op ComputeOp), lim computeLimits) (V, bool) {
 	var step computeStep[V]
-	found, h, _ := m.seek(key)
-	if e := found; fast && e != nil && !m.isMeta(e) {
-		timed := m.timed.Load()
-		if m.isIface() {
-			if result, ok, done := m.ifaceComputeFast(e, fn, timed, &step); done {
-				return result, ok
-			}
-		} else if m.isWide() {
-			if result, ok, done := m.wideComputeFast(e, fn, timed, &step); done {
-				return result, ok
-			}
-		} else {
-			for attempt := 0; attempt < computeFastAttempts; attempt++ {
-				old, live := m.loadCell(e)
-				if !live || (timed && !m.permanent(e)) {
-					break
-				}
-				newValue, op := fn(old, true)
-				if op == CancelOp {
-					return old, true
-				}
-				if op != UpdateOp || m.isReservedLiteral(newValue) {
-					step.record(old, typedWideToken{}, newValue, op)
-					break
-				}
-				if m.casWord(e, old, newValue) {
-					m.touch(e)
-					return newValue, true
-				}
-			}
-		}
-	}
-
+	h := m.hash(key)
 	shardIndex := h & m.shardMask
 	s := &m.shards[shardIndex]
 	if !s.mu.TryLock() {

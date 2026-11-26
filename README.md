@@ -93,8 +93,8 @@ heap when you pass it in. When the value type is fixed, `TypedMap[K, V]` stores 
 **inline** — no interface boxing, no allocation when updating values up to 64 bytes,
 and `Load` returns `V` directly with no type assertion. Reads and plain updates of
 existing keys are normally lock-free; inserting a new key, deleting one (except in the
-inline integer-key layout), and updating a key that carries a TTL or hit budget take a
-short per-shard lock. It is a separate type, so the existing `Map`/`New`/`Store`/`Load`
+inline integer-key layout), updating a key that carries a TTL or hit budget, and every
+`Compute` take a short per-shard lock. It is a separate type, so the existing `Map`/`New`/`Store`/`Load`
 API is untouched.
 
 ```go
@@ -255,14 +255,14 @@ the plain-map pattern can do it because you write the code yourself under the lo
 | Key types | any `comparable` | `string` or `int64` only, via `S()` / `I()` | any comparable | any `comparable` | any `comparable` | `string` (`New`), `fmt.Stringer` (`NewStringer`), or any `comparable` with your own shard function | any `comparable` |
 | Value types | any; values over 64 bytes allocate on every update | any (boxed) | any (boxed) | any | any; pointer-free values ≤ 64 bytes inline only with `WithFlatValues` | any | any |
 | Reads take a lock | no, except a read that lands on an entry a writer is replacing or removing at that instant, which retries a few times and then waits for that shard's lock | same as `TypedMap` | no | no | no shard mutex; its docs say a preempted writer can stall a same-slot reader | per-shard `RLock` | `RLock` |
-| Writes | updating an existing key is lock-free; inserts, deletes (except on integer-key maps in the inline layout) and every TTL or hit-limited write take a per-shard lock | updating an existing key with a value of the same type is lock-free; inserts, deletes, type-changing updates, TTL or hit-limited writes and writes through a value cloner take a per-shard lock | per-node lock (hash trie) | per-bucket mutex | per-shard mutex | per-shard `Lock` | one global `Lock` |
+| Writes | updating an existing key is lock-free; inserts, deletes (except on integer-key maps in the inline layout), every TTL or hit-limited write and every `Compute` take a per-shard lock | updating an existing key with a value of the same type is lock-free; inserts, deletes, type-changing updates, TTL or hit-limited writes, writes through a value cloner and every `Compute` take a per-shard lock | per-node lock (hash trie) | per-bucket mutex | per-shard mutex | per-shard `Lock` | one global `Lock` |
 | Per-entry TTL (each key its own lifetime) | yes — `StoreWithTTL` and options variants | yes | no | no | no | no | DIY |
 | Map-wide TTL (one lifetime for every key) | no — pass the TTL on each write | no | no | no | yes — `WithTTL` / `WithTTLTicks` | no | DIY |
 | When an expired key disappears | never before its TTL; reads stop returning it about 1 ms late (cached clock; later while the CPU is saturated) | same | — | — | never before its TTL; after that, when a janitor pass runs ("expiry may be later", no upper bound in its docs) | — | DIY |
 | Hit-limited entries (read budget) | yes — `StoreWithHits` | yes | no | no | no | no | DIY |
 | Size cap with eviction | yes — `WithMaxSize`, per shard, evicts expired first, then the least recently written of a small sample | yes — `WithMaxSize`, one exact cap for the whole map, same eviction order | no | no | yes — `WithMaxSize`, per shard, by write recency | no | DIY |
 | Custom clock | yes — `WithClock` (nanoseconds) | yes | no | no | yes — `WithClock` (ticks, needs `WithTTLTicks`) | no | DIY |
-| `Compute` (atomic read-modify-write) | yes — `fn` runs again when another writer changes the key, so it must be pure; `ComputeWithOptions` sets a TTL or hit budget, `ComputeKeepTTL` keeps the current ones | yes — lock-free attempt first, then the shard lock; same `fn` rule | no | yes | yes, plus an in-place `Update` | `Upsert` (callback under the shard lock) | DIY |
+| `Compute` (atomic read-modify-write) | yes — `fn` runs under the shard lock, so `Compute` calls on one key never overlap; a plain `Store` racing the key makes `fn` run again; `ComputeWithOptions` sets a TTL or hit budget, `ComputeKeepTTL` keeps the current ones | yes — same as `TypedMap` | no | yes | yes, plus an in-place `Update` | `Upsert` (callback under the shard lock) | DIY |
 | `LoadOrCompute` (lazy value) | no | no | no | yes | yes | no | DIY |
 | `Swap` | yes | yes | yes | yes — `LoadAndStore` | yes | no | DIY |
 | `CompareAndSwap` / `CompareAndDelete` | yes — the methods panic if `V` is not comparable; the package functions require comparable `V` at compile time | yes (custom equality via `MapEqualer`) | yes | no — use `Compute` | yes — package functions, need comparable `V` | conditional delete only (`RemoveCb`) | DIY |
@@ -295,9 +295,14 @@ below says what the choice gives you, what it costs, and what to use when it doe
 
 **Semantics worth knowing**
 
-- **`Compute` is optimistic.** It tries a lock-free update first and calls `fn` again if
-  another writer changed the key in between, so `fn` should be a pure function of the
-  old value. Without contention it runs once.
+- **`Compute` holds the shard lock while `fn` runs.** `Compute`, `ComputeWithOptions`
+  and `ComputeKeepTTL` calls on the same key never overlap, and `fn` runs once per call
+  when only those methods write the key, so a callback with side effects (a token
+  bucket, a "first caller wins" flag) is safe. Plain writes such as `Store`, `Swap`,
+  `CompareAndSwap` and lock-free deletes don't wait for that lock; if one changes the
+  key while `fn` runs, `fn` runs again on the new value. `fn` must not call the same
+  map, or it can deadlock. The lock costs speed: see
+  [Atomic read-modify-write](#atomic-read-modify-write-benchmarkcomputeinc-benchmarkratelimit).
 - **A plain write makes a key permanent.** `Store`, `Swap`, `CompareAndSwap` and
   `Compute` on a key that has a TTL or hit budget replace those limits. To keep limits,
   pass them again with the `…WithOptions` write; on `TypedMap`, `ComputeWithOptions` sets
@@ -1330,29 +1335,35 @@ inline value buffer instead. With `SessionBig` `TypedMap` is fastest at 8 gorout
 Only maps with a native read-modify-write are included: `Compute` for `TypedMap`,
 tmap and xsync, and one locked read-modify-write for the mutex and sharded maps.
 `sync.Map` and cmap have no such primitive. `ComputeInc` increments pre-seeded
-counters; `RateLimit` creates each counter on first touch. ns/op.
+counters; `RateLimit` creates each counter on first touch. ns/op, median of 5 runs.
+This table and the token-bucket table below were re-measured, with every map re-run in
+the same session, after `Compute` moved its callback under the shard lock.
 
 8 goroutines:
 
 | Workload | **Typed** | tmap | xsync | map+Mutex | sharded map |
 |---|---:|---:|---:|---:|---:|
-| ComputeInc Zipf | **14.5** | 42.0 | 52.2 | 112 | 61.0 |
-| ComputeInc Uniform | **13.3** | 31.8 | 22.8 | 165 | 38.9 |
-| RateLimit Zipf | **14.7** | 42.6 | 50.1 | 117 | 61.7 |
-| RateLimit Uniform | **13.9** | 31.1 | 22.7 | 163 | 39.4 |
+| ComputeInc Zipf | **36.4** | 41.7 | 53.1 | 115 | 62.8 |
+| ComputeInc Uniform | 28.8 | 31.6 | **22.8** | 161 | 39.2 |
+| RateLimit Zipf | **37.6** | 42.0 | 51.5 | 112 | 64.5 |
+| RateLimit Uniform | 29.2 | 31.2 | **22.6** | 162 | 39.6 |
 
 1 goroutine:
 
 | Workload | **Typed** | tmap | xsync | map+Mutex | sharded map |
 |---|---:|---:|---:|---:|---:|
-| ComputeInc Zipf | **31.3** | 53.6 | 90.6 | 52.0 | 56.2 |
-| ComputeInc Uniform | **74.3** | 117 | 118 | 118 | 107 |
-| RateLimit Zipf | **31.4** | 52.1 | 65.2 | 52.1 | 56.8 |
-| RateLimit Uniform | **83.7** | 94.3 | 104 | 117 | 107 |
+| ComputeInc Zipf | 66.5 | 53.1 | 86.2 | **52.3** | 55.9 |
+| ComputeInc Uniform | 128 | 118 | 120 | **97.5** | 107 |
+| RateLimit Zipf | 66.8 | **52.3** | 65.3 | 52.5 | 55.9 |
+| RateLimit Uniform | 111 | **94.0** | 103 | 94.9 | 105 |
 
-`TypedMap` is fastest in all eight rows. Its `Compute` first tries a lock-free
-compare-and-swap, and `fn` runs again when another writer changes the key between
-attempts, so it must not have side effects.
+At 8 goroutines `TypedMap` is fastest in both Zipf rows and second to xsync in both
+Uniform rows (28.8 vs 22.8 ns). At 1 goroutine it is slowest in three of the four rows
+and fourth of five in ComputeInc Zipf; the mutex map is fastest in both ComputeInc rows
+(52.3 vs 66.5 ns and 97.5 vs 128 ns). `Compute` holds the shard lock while `fn` runs,
+so `Compute` calls on one key never overlap; before that change it tried a lock-free
+compare-and-swap first and was fastest in all eight rows, but `fn` could run several
+times and concurrently on the same key.
 
 #### Token-bucket rate limiter with and without TTL (`BenchmarkRateLimitTTL*`)
 
@@ -1366,19 +1377,24 @@ its column with the "no TTL" columns. ns/op.
 
 | Workload | tmap + TTL | map+Mutex + TTL | sharded + TTL | **Typed** (no TTL) | tmap (no TTL) | map+Mutex (no TTL) | sharded (no TTL) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| RateLimitTTL Zipf | 84.8 | 145 | 77.3 | **36.2** | 83.8 | 129 | 68.9 |
-| RateLimitTTL Uniform | 57.4 | 231 | 52.1 | **18.8** | 53.7 | 192 | 45.6 |
+| RateLimitTTL Zipf | 85.1 | 143 | 76.6 | **54.4** | 82.6 | 128 | 69.1 |
+| RateLimitTTL Uniform | 58.2 | 228 | 51.5 | **32.5** | 54.1 | 192 | 45.9 |
 
 1 goroutine:
 
 | Workload | tmap + TTL | map+Mutex + TTL | sharded + TTL | **Typed** (no TTL) | tmap (no TTL) | map+Mutex (no TTL) | sharded (no TTL) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| RateLimitTTL Zipf | 113 | 78.5 | 83.8 | 69.1 | 102 | **62.1** | 68.1 |
-| RateLimitTTL Uniform | 226 | 182 | 185 | **95.6** | 205 | 127 | 136 |
+| RateLimitTTL Zipf | 113 | 77.1 | 84.7 | 99.1 | 103 | **63.7** | 67.4 |
+| RateLimitTTL Uniform | 227 | 178 | 181 | 130 | 204 | **128** | 133 |
+
+At 8 goroutines `TypedMap` is fastest in both rows. At 1 goroutine the mutex map without
+a TTL is fastest in both (63.7 vs 99.1 ns for `TypedMap` with Zipf keys, 128 vs 130 ns
+with uniform keys).
 
 ### TTL entries vs tmap
 
-Same machine and run as everything above.
+Same machine and run as the tmap suite tables above, except the two read-modify-write
+tables, which were re-measured later.
 
 tmap's own TTL benchmark (`BenchmarkTTL`, through tmap's alosmap adapter): `int` keys
 and `int64` values with a one-hour TTL, so nothing expires during the run. Updates go
@@ -2407,9 +2423,11 @@ fmt.Println(m.Has(alosmap.I(3))) // false
 `Compute(key, fn)` reads the current value, runs `fn(old, loaded)`, and applies the
 returned op — `UpdateOp` writes `new`, `DeleteOp` removes the key, `CancelOp` leaves it
 untouched. The whole read-modify-write is atomic, so it is the right tool whenever the new
-value depends on the old one (a plain `Store` can lose concurrent updates). `fn` must be
-**pure / side-effect-free**: under contention it may be invoked more than once before an
-update commits.
+value depends on the old one (a plain `Store` can lose concurrent updates). `fn` runs
+under the key's shard lock, so two `Compute` calls on one key never run `fn` at the same
+time, and `fn` runs once per call unless a plain write such as `Store` changes the key
+while it runs, in which case it runs again on the new value. `fn` must not read or write
+the same map.
 
 ```go
 hits := alosmap.NewTyped[string, int64]()
@@ -2510,7 +2528,7 @@ map's speed.
 | `tm.CompareAndSwap(k, old, new) bool` | Conditional replace; panics if `V` is not comparable |
 | `tm.CompareAndDelete(k, old) bool` | Conditional delete; panics if `V` is not comparable |
 | `alosmap.CompareAndSwap(tm, k, old, new)` / `CompareAndDelete(tm, k, old)` / `CompareAndSwapWithOptions(tm, k, old, new, opts)` | The same operations as package functions that require `V comparable` at compile time |
-| `tm.Compute(k, fn) (V, bool)` | Atomic read-modify-write; `fn(old, loaded)` returns `(new, op)` where `op` is a `ComputeOp`: `UpdateOp`, `DeleteOp` or `CancelOp`. It tries a bounded lock-free update first, then takes the shard lock. The result has no TTL or hit limit. `fn` must be pure — it runs again when another writer changes the key between attempts |
+| `tm.Compute(k, fn) (V, bool)` | Atomic read-modify-write; `fn(old, loaded)` returns `(new, op)` where `op` is a `ComputeOp`: `UpdateOp`, `DeleteOp` or `CancelOp`. `fn` runs under the key's shard lock, so `Compute` calls on one key never overlap; it runs again only if a plain write changes the key meanwhile, and must not call the same map. The result has no TTL or hit limit |
 | `tm.ComputeWithOptions(k, fn, EntryOptions)` | `Compute` that applies `EntryOptions` to the new value |
 | `tm.ComputeKeepTTL(k, fn) (V, bool)` | `Compute` that keeps the key's current deadline and remaining hit budget; an absent or expired key is written without limits |
 | `tm.StoreWithTTL(k, v, ttl)` | Insert with time-to-live |
@@ -2612,7 +2630,7 @@ map's speed.
 | `CompareAndSwap(key, old, new) bool` | Replace only when the current value matches |
 | `CompareAndSwapWithOptions(key, old, new, opts)` | CAS plus `EntryOptions` |
 | `CompareAndDelete(key, old) bool` | Delete only when the current value matches |
-| `Compute(key, fn) (any, bool)` | Atomic read-modify-write with the same `fn` contract as `TypedMap.Compute`: a bounded lock-free attempt first, then the shard lock; the result has no TTL or hit limit |
+| `Compute(key, fn) (any, bool)` | Atomic read-modify-write with the same `fn` contract as `TypedMap.Compute`: `fn` runs under the key's shard lock; the result has no TTL or hit limit |
 | `Range(func(Key, any) bool)` | Visit all live entries |
 | `RangePar(func(Key, any) bool)` | Visit entries from up to `GOMAXPROCS` goroutines; the visitor must be safe for concurrent use; after it returns false, each other worker makes at most the one call it had already begun |
 | `Snapshot() []Pair` | Copy the live entries into a slice, built with `Range`; not atomic under concurrent writes |
