@@ -1,0 +1,49 @@
+# Allowlist: this repository contains only the production library source.
+# Everything is ignored by default; production files are re-included below.
+# Build artifacts, profiles, benchmark output, scratch docs, and tests stay local.
+
+/*
+
+!/.gitignore
+!/go.mod
+!/go.sum
+!/README.md
+!/doc.go
+!/map.go
+!/hash.go
+!/modifiers.go
+!/rangefast.go
+!/typedmap.go
+!/typedmap_ext.go
+!/typedmap_ext_test.go
+!/typedmap_cases_test.go
+!/typedmap_ext_cases_test.go
+!/testall_cases_test.go
+!/testall_test.go
+!/iface_amd64.go
+!/iface_amd64.s
+!/prefetch_amd64.go
+!/prefetch_amd64.s
+!/prefetch_generic.go
+!/spin_amd64.go
+!/spin_amd64.s
+!/spin_generic.go
+!/touch_amd64.go
+!/touch_generic.go
+!/typedflat.go
+!/typedwide.go
+!/typedcompare.go
+!/typedbound.go
+!/typediface.go
+!/typedifacecore.go
+!/typedmapscan_map.go
+!/monoclock.go
+!/procpin.go
+
+# Benchmark suite (separate module). Its own .gitignore drops results/.
+!/benchmarks/
+!/benchmarks/**
+
+# Fair head-to-head suite (separate module).
+!/fairbenchmark/
+!/fairbenchmark/**
